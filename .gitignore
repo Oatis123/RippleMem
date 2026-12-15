@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local memory data & databases
+data/
+memory_data/
+*.db
+*.sqlite
+*.sqlite3
+graph.json
+graph.json.tmp
+*.corrupt-*
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db

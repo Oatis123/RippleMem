@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ripplemem"
+version = "0.1.0"
+description = "Hybrid vector, lexical (SQLite FTS5), and weighted associative graph memory for AI agents."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Oatis123" }]
+keywords = [
+    "memory",
+    "ai-agents",
+    "llm",
+    "knowledge-graph",
+    "associative-memory",
+    "rag",
+    "chromadb",
+    "fts5",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "chromadb>=1.0,<2.0",
+    "pydantic>=2.0,<3.0",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=1.50,<3.0"]
+ollama = ["ollama>=0.4,<1.0"]
+extractors = ["openai>=1.50,<3.0"]
+all = [
+    "openai>=1.50,<3.0",
+    "ollama>=0.4,<1.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+ripplemem = "ripplemem.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Oatis123/RippleMem"
+Repository = "https://github.com/Oatis123/RippleMem"
+Issues = "https://github.com/Oatis123/RippleMem/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ripplemem"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
