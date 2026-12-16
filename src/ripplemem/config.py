@@ -135,7 +135,7 @@ class RippleMemConfig:
             else self.data_dir / "lexical.db"
         )
         self.graph_path = (
-            Path(self.graph_path) if self.graph_path is not None else self.data_dir / "graph.json"
+            Path(self.graph_path) if self.graph_path is not None else self.data_dir / "graph.db"
         )
 
         self.embedding_base_url = self.embedding_base_url or _env_str(

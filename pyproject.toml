@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ripplemem"
-version = "0.1.0"
+version = "0.2.1"
 description = "Hybrid vector, lexical (SQLite FTS5), and weighted associative graph memory for AI agents."
 readme = "README.md"
 license = { file = "LICENSE" }

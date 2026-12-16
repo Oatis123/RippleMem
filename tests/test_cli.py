@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 
@@ -56,9 +55,18 @@ def test_inspect_search_list_and_delete(tmp_path: Path, fake_embedder: FakeEmbed
     assert real["lexical_deleted"] == 1
     assert real["error"] is None
 
-    graph_data = json.loads((tmp_path / "graph.json").read_text(encoding="utf-8"))
-    assert id1 not in graph_data
-    assert all(edge[0] != id1 for edge in graph_data[id2]["edges"])
+    graph_conn = sqlite3.connect(tmp_path / "graph.db")
+    try:
+        assert graph_conn.execute("SELECT COUNT(*) FROM nodes WHERE id = ?", (id1,)).fetchone()[0] == 0
+        assert (
+            graph_conn.execute(
+                "SELECT COUNT(*) FROM edges WHERE src = ? OR dst = ?", (id1, id1)
+            ).fetchone()[0]
+            == 0
+        )
+        assert graph_conn.execute("SELECT COUNT(*) FROM nodes WHERE id = ?", (id2,)).fetchone()[0] == 1
+    finally:
+        graph_conn.close()
 
     conn = sqlite3.connect(tmp_path / "lexical.db")
     try:

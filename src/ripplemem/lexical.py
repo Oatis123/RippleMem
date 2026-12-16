@@ -61,6 +61,9 @@ class LexicalMemory:
         self._init_db()
 
     def _init_db(self) -> None:
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA synchronous=NORMAL;")
+        self.conn.execute("PRAGMA busy_timeout=5000;")
         with self.conn:
             self.conn.execute(
                 """

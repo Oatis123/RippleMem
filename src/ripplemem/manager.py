@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import random
 import threading
 import uuid
 from datetime import datetime
@@ -25,7 +24,7 @@ class RippleMem:
     Combines three synchronized stores:
     1. Vector memory (ChromaDB) for semantic entry points and edge weighting.
     2. Lexical memory (SQLite FTS5 + Dice) for exact keyword/entity links.
-    3. Weighted associative graph (JSON) for 1-hop and 2-hop "ripple" recall.
+    3. Weighted associative graph (SQLite WAL) for 1-hop and 2-hop "ripple" recall.
     """
 
     def __init__(
@@ -58,16 +57,17 @@ class RippleMem:
             default_limit=self.config.lexical_limit,
             stop_words=self.config.stop_words,
         )
-        self.graph = Graph(nodes_file_path=self.config.graph_path)
+        self.graph = Graph(db_path=self.config.graph_path)
         self._write_lock = threading.RLock()
         logger.info("RippleMem initialized at %s", self.config.data_dir)
 
-    def _link_node(
+    def _compute_edges(
         self,
         node_id: str,
         v_relevant: list[tuple[str, float]],
         l_relevant: list[tuple[str, float]],
-    ) -> None:
+    ) -> list[tuple[str, int]]:
+        edges: list[tuple[str, int]] = []
         for other_id, sim in v_relevant:
             if other_id == node_id:
                 continue
@@ -77,12 +77,13 @@ class RippleMem:
                 level = 2
             else:
                 level = 3
-            self.graph.add_edge(from_id=node_id, to_id=other_id, level=level)
+            edges.append((other_id, level))
 
         for other_id, _ in l_relevant:
             if other_id == node_id:
                 continue
-            self.graph.add_edge(from_id=node_id, to_id=other_id, level=2)
+            edges.append((other_id, 2))
+        return edges
 
     def remember(
         self,
@@ -133,9 +134,12 @@ class RippleMem:
                 )
 
                 timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                self.graph.add_node(Node(data=cleaned, type=type, timestamp=timestamp), id=node_id)
-                self._link_node(node_id, v_relevant, l_relevant)
-                self.graph.save_nodes()
+                edges = self._compute_edges(node_id, v_relevant, l_relevant)
+                self.graph.add_node_with_edges(
+                    node_id=node_id,
+                    node=Node(data=cleaned, type=type, timestamp=timestamp),
+                    edges=edges,
+                )
 
                 logger.info("[REMEMBER] Saved (%s) [%s]: %s", type, node_id[:8], cleaned)
                 return node_id
@@ -179,20 +183,7 @@ class RippleMem:
     def random_memory(self, type: str = "fact") -> dict[str, Any] | None:
         """Pick a random memory node of the given type."""
         with self._write_lock:
-            candidates = [
-                (node_id, node)
-                for node_id, node in self.graph.nodes.items()
-                if node.type == type
-            ]
-        if not candidates:
-            return None
-        memory_id, node = random.choice(candidates)
-        return {
-            "id": memory_id,
-            "text": node.data,
-            "type": node.type,
-            "timestamp": node.timestamp,
-        }
+            return self.graph.random_node(type=type)
 
     def graph_snapshot(self) -> dict[str, list[dict[str, Any]]]:
         """Return a snapshot of all nodes and deduplicated undirected links."""
@@ -250,12 +241,12 @@ class RippleMem:
                 )
 
                 timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                self.graph.add_node(
-                    Node(data=cleaned, type=resolved_type, timestamp=timestamp),
-                    id=memory_id,
+                edges = self._compute_edges(memory_id, v_relevant, l_relevant)
+                self.graph.add_node_with_edges(
+                    node_id=memory_id,
+                    node=Node(data=cleaned, type=resolved_type, timestamp=timestamp),
+                    edges=edges,
                 )
-                self._link_node(memory_id, v_relevant, l_relevant)
-                self.graph.save_nodes()
 
                 logger.info("[UPDATE] Memory %s updated: %s", memory_id, cleaned)
                 return True
@@ -266,6 +257,7 @@ class RippleMem:
     def close(self) -> None:
         """Close underlying database connections."""
         self.l_memory.close()
+        self.graph.close()
 
     def __enter__(self) -> RippleMem:
         return self

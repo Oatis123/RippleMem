@@ -23,6 +23,14 @@ def resolve_memory_dir(data_dir: Path | str | None = None) -> Path:
     return Path(env_dir) if env_dir else Path("./ripplemem_data")
 
 
+def _connect_sqlite(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
+
+
 def inspect_memory(memory_id: str, memory_dir: Path | str | None = None) -> dict[str, Any]:
     """Inspect all three storage backends for ``memory_id``."""
     root = resolve_memory_dir(memory_dir)
@@ -39,9 +47,44 @@ def inspect_memory(memory_id: str, memory_dir: Path | str | None = None) -> dict
         "chroma_collections": [],
     }
 
-    graph_path = root / "graph.json"
-    if graph_path.exists():
-        with open(graph_path, encoding="utf-8") as fh:
+    graph_db_path = root / "graph.db"
+    legacy_json_path = root / "graph.json"
+
+    if graph_db_path.exists():
+        conn = _connect_sqlite(graph_db_path)
+        try:
+            row = conn.execute(
+                "SELECT id, data, type, timestamp FROM nodes WHERE id = ?",
+                (memory_id,),
+            ).fetchone()
+            if row:
+                info["found_in_graph"] = True
+                info["text"] = row["data"]
+                info["type"] = row["type"]
+                info["timestamp"] = row["timestamp"]
+                info["outgoing_edges"] = [
+                    [r["dst"], int(r["level"])]
+                    for r in conn.execute(
+                        "SELECT dst, level FROM edges WHERE src = ?",
+                        (memory_id,),
+                    )
+                ]
+            info["incoming_edges"] = [
+                (r["src"], int(r["level"]), r["data"])
+                for r in conn.execute(
+                    """
+                    SELECT e.src, e.level, n.data
+                    FROM edges e
+                    JOIN nodes n ON n.id = e.src
+                    WHERE e.dst = ?
+                    """,
+                    (memory_id,),
+                )
+            ]
+        finally:
+            conn.close()
+    elif legacy_json_path.exists():
+        with open(legacy_json_path, encoding="utf-8") as fh:
             graph_data = json.load(fh)
 
         if memory_id in graph_data:
@@ -60,8 +103,7 @@ def inspect_memory(memory_id: str, memory_dir: Path | str | None = None) -> dict
 
     lexical_path = root / "lexical.db"
     if lexical_path.exists():
-        conn = sqlite3.connect(lexical_path)
-        conn.row_factory = sqlite3.Row
+        conn = _connect_sqlite(lexical_path)
         try:
             row = conn.execute(
                 "SELECT id, text, metadata FROM memory_nodes WHERE id = ?",
@@ -96,7 +138,7 @@ def delete_memory_by_id(
     *,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Safely delete ``memory_id`` across graph.json, lexical.db, and all ChromaDB collections."""
+    """Safely delete ``memory_id`` across graph.db, lexical.db, and all ChromaDB collections."""
     root = resolve_memory_dir(memory_dir)
     results: dict[str, Any] = {
         "id": memory_id,
@@ -109,10 +151,41 @@ def delete_memory_by_id(
         "error": None,
     }
 
-    graph_path = root / "graph.json"
-    if graph_path.exists():
+    graph_db_path = root / "graph.db"
+    legacy_json_path = root / "graph.json"
+
+    if graph_db_path.exists():
         try:
-            with open(graph_path, encoding="utf-8") as fh:
+            conn = _connect_sqlite(graph_db_path)
+            try:
+                with conn:
+                    node_existed = (
+                        conn.execute(
+                            "SELECT 1 FROM nodes WHERE id = ?", (memory_id,)
+                        ).fetchone()
+                        is not None
+                    )
+                    pruned_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM edges WHERE dst = ?", (memory_id,)
+                        ).fetchone()[0]
+                    )
+                    results["graph_deleted"] = node_existed
+                    results["graph_edges_pruned"] = pruned_count
+
+                    if not dry_run and (node_existed or pruned_count > 0):
+                        conn.execute("DELETE FROM nodes WHERE id = ?", (memory_id,))
+                        conn.execute(
+                            "DELETE FROM edges WHERE src = ? OR dst = ?",
+                            (memory_id, memory_id),
+                        )
+            finally:
+                conn.close()
+        except Exception as exc:
+            results["error"] = f"Graph error: {exc}"
+    elif legacy_json_path.exists():
+        try:
+            with open(legacy_json_path, encoding="utf-8") as fh:
                 graph_data = json.load(fh)
 
             node_existed = memory_id in graph_data
@@ -134,19 +207,19 @@ def delete_memory_by_id(
             results["graph_edges_pruned"] = pruned_count
 
             if not dry_run and (node_existed or pruned_count > 0):
-                tmp_path = graph_path.with_suffix(".json.tmp")
+                tmp_path = legacy_json_path.with_suffix(".json.tmp")
                 with open(tmp_path, "w", encoding="utf-8") as fh:
                     json.dump(graph_data, fh, ensure_ascii=False, indent=4)
                     fh.flush()
                     os.fsync(fh.fileno())
-                os.replace(tmp_path, graph_path)
+                os.replace(tmp_path, legacy_json_path)
         except Exception as exc:
             results["error"] = f"Graph error: {exc}"
 
     lexical_path = root / "lexical.db"
     if lexical_path.exists():
         try:
-            conn = sqlite3.connect(lexical_path)
+            conn = _connect_sqlite(lexical_path)
             try:
                 with conn:
                     if dry_run:
@@ -193,14 +266,45 @@ def search_memories(
     *,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """Substring search across graph.json and lexical.db."""
+    """Substring search across graph.db and lexical.db."""
     root = resolve_memory_dir(memory_dir)
     query_lower = query.lower().strip()
     matches: dict[str, dict[str, Any]] = {}
 
-    graph_path = root / "graph.json"
-    if graph_path.exists():
-        with open(graph_path, encoding="utf-8") as fh:
+    graph_db_path = root / "graph.db"
+    legacy_json_path = root / "graph.json"
+
+    if graph_db_path.exists():
+        conn = _connect_sqlite(graph_db_path)
+        try:
+            pattern = f"%{query_lower}%"
+            cur = conn.execute(
+                """
+                SELECT
+                    n.id,
+                    n.data,
+                    n.type,
+                    n.timestamp,
+                    (SELECT COUNT(*) FROM edges e WHERE e.src = n.id) AS edge_count
+                FROM nodes n
+                WHERE lower(n.id) LIKE ? OR lower(n.data) LIKE ?
+                LIMIT ?
+                """,
+                (pattern, pattern, limit),
+            )
+            for row in cur:
+                nid = str(row["id"])
+                matches[nid] = {
+                    "id": nid,
+                    "text": str(row["data"]),
+                    "type": str(row["type"]),
+                    "timestamp": str(row["timestamp"]),
+                    "edge_count": int(row["edge_count"]),
+                }
+        finally:
+            conn.close()
+    elif legacy_json_path.exists():
+        with open(legacy_json_path, encoding="utf-8") as fh:
             graph_data = json.load(fh)
         for nid, node in graph_data.items():
             data_text = str(node.get("data", ""))
@@ -214,9 +318,8 @@ def search_memories(
                 }
 
     lexical_path = root / "lexical.db"
-    if lexical_path.exists():
-        conn = sqlite3.connect(lexical_path)
-        conn.row_factory = sqlite3.Row
+    if lexical_path.exists() and len(matches) < limit:
+        conn = _connect_sqlite(lexical_path)
         try:
             cur = conn.execute(
                 "SELECT id, text FROM memory_nodes WHERE id LIKE ? OR text LIKE ?",
@@ -243,13 +346,45 @@ def list_recent_memories(
     *,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """List the most recent memories stored in graph.json."""
+    """List the most recent memories stored in graph.db."""
     root = resolve_memory_dir(memory_dir)
-    graph_path = root / "graph.json"
-    if not graph_path.exists():
+    graph_db_path = root / "graph.db"
+    legacy_json_path = root / "graph.json"
+
+    if graph_db_path.exists():
+        conn = _connect_sqlite(graph_db_path)
+        try:
+            cur = conn.execute(
+                """
+                SELECT
+                    n.id,
+                    n.data,
+                    n.type,
+                    n.timestamp,
+                    (SELECT COUNT(*) FROM edges e WHERE e.src = n.id) AS edge_count
+                FROM nodes n
+                ORDER BY n.timestamp DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            return [
+                {
+                    "id": str(row["id"]),
+                    "text": str(row["data"]),
+                    "type": str(row["type"]),
+                    "timestamp": str(row["timestamp"]),
+                    "edge_count": int(row["edge_count"]),
+                }
+                for row in cur
+            ]
+        finally:
+            conn.close()
+
+    if not legacy_json_path.exists():
         return []
 
-    with open(graph_path, encoding="utf-8") as fh:
+    with open(legacy_json_path, encoding="utf-8") as fh:
         graph_data = json.load(fh)
 
     items = [
@@ -266,6 +401,34 @@ def list_recent_memories(
     return items[:limit]
 
 
+def _load_nodes_for_reindex(graph_path: Path) -> list[tuple[str, str, str, str]]:
+    """Load ``(id, data, type, timestamp)`` tuples from ``graph.db`` or legacy ``graph.json``."""
+    if graph_path.exists() and graph_path.suffix != ".json":
+        conn = _connect_sqlite(graph_path)
+        try:
+            return [
+                (str(r["id"]), str(r["data"]), str(r["type"]), str(r["timestamp"]))
+                for r in conn.execute("SELECT id, data, type, timestamp FROM nodes")
+            ]
+        finally:
+            conn.close()
+
+    legacy_path = graph_path if graph_path.suffix == ".json" else graph_path.with_suffix(".json")
+    if legacy_path.exists():
+        raw_nodes = json.loads(legacy_path.read_text(encoding="utf-8"))
+        return [
+            (
+                str(nid),
+                str(info.get("data", "")),
+                str(info.get("type", "fact")),
+                str(info.get("timestamp", "")),
+            )
+            for nid, info in raw_nodes.items()
+        ]
+
+    raise FileNotFoundError(f"Graph database not found: {graph_path}")
+
+
 def reindex_vectors(
     memory_dir: Path | str | None = None,
     *,
@@ -274,14 +437,11 @@ def reindex_vectors(
     batch_size: int = 32,
     dry_run: bool = False,
 ) -> tuple[int, int]:
-    """Re-index all nodes from graph.json into the configured ChromaDB embedding collection."""
+    """Re-index all nodes from graph.db into the configured ChromaDB embedding collection."""
     cfg = config if config is not None else RippleMemConfig(data_dir=resolve_memory_dir(memory_dir))
     assert cfg.graph_path is not None and cfg.vector_db_path is not None
 
-    if not cfg.graph_path.exists():
-        raise FileNotFoundError(f"Graph file not found: {cfg.graph_path}")
-
-    raw_nodes = json.loads(cfg.graph_path.read_text(encoding="utf-8"))
+    raw_nodes = _load_nodes_for_reindex(Path(cfg.graph_path))
     total = len(raw_nodes)
     if dry_run:
         return 0, total
@@ -296,17 +456,17 @@ def reindex_vectors(
 
     pending: list[tuple[str, str, dict[str, Any]]] = []
     skipped = 0
-    for node_id, info in raw_nodes.items():
+    for node_id, raw_text, node_type, timestamp in raw_nodes:
         if node_id in existing_ids:
             skipped += 1
             continue
-        text = str(info.get("data", "")).strip()
+        text = raw_text.strip()
         if not text:
             skipped += 1
             continue
         metadata = {
-            "type": info.get("type", "fact"),
-            "timestamp": info.get("timestamp", ""),
+            "type": node_type or "fact",
+            "timestamp": timestamp,
         }
         pending.append((node_id, text, metadata))
 
@@ -362,7 +522,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_reindex = subparsers.add_parser(
         "reindex",
-        help="Re-index graph.json nodes into a target embedding model collection.",
+        help="Re-index graph.db nodes into a target embedding model collection.",
     )
     p_reindex.add_argument("--provider", default=None, help="ollama | openrouter | openai | openai_compatible")
     p_reindex.add_argument("--model", default=None, help="Embedding model ID.")

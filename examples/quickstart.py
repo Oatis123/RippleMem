@@ -27,4 +27,4 @@ with RippleMem(config=config) as mem:
         print("-", item)
 
     if fact_id:
-        mem.update(fact_id, "Alice prefers Python, FastAPI, and PostgreSQL for backend APIs")
+        mem.update(fact_id, "Alice prefers Python, FastAPI, and SQLite WAL for backend APIs")

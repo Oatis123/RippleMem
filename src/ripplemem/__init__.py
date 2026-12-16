@@ -14,7 +14,7 @@ from .lexical import DEFAULT_STOP_WORDS, LexicalMemory
 from .manager import RippleMem
 from .vector import VectorMemory
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "DEFAULT_STOP_WORDS",

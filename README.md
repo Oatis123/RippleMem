@@ -1,6 +1,6 @@
 # RippleMem
 
-Associative long-term memory for AI agents, built on ChromaDB, SQLite FTS5, and a weighted JSON graph.
+Associative long-term memory for AI agents, built on ChromaDB, SQLite FTS5, and a weighted SQLite WAL graph.
 
 Plain top-k vector search tends to pull isolated chunks that happen to match the query wording. RippleMem takes a different route: on write, each memory is linked to existing ones by both semantic similarity and lexical overlap; on recall, it finds the closest vector match and walks outward through weighted graph edges (1-hop for normal links, 2-hop through strong level-3 links) to pull related context along with it.
 
@@ -13,8 +13,8 @@ Each memory is stored across three local files inside `data_dir`:
 ![RippleMem write, reconciliation and storage pipeline](docs/assets/architecture.png)
 
 - `db/` (ChromaDB) handles semantic lookup and deduplication for `fact` nodes (`cosine > 0.95`).
-- `lexical.db` (SQLite FTS5) catches exact terms, names, and entities via BM25 + Dice similarity (EN/RU stop words included).
-- `graph.json` holds nodes (`fact` or `event`) and undirected weighted edges, written atomically via `.tmp` + `fsync` + `os.replace`. If the file is ever corrupted, it gets moved to `graph.json.corrupt-*` instead of being overwritten.
+- `lexical.db` (SQLite FTS5, WAL mode) catches exact terms, names, and entities via BM25 + Dice similarity (EN/RU stop words included).
+- `graph.db` (SQLite WAL) holds nodes (`fact` or `event`) and undirected weighted edges with indexed 1-hop / 2-hop traversal and `ON DELETE CASCADE` edge pruning. Existing `graph.json` files from v0.1.x are auto-migrated on first startup (`graph.json.migrated`); corrupt files are quarantined to `*.corrupt-*` instead of being overwritten.
 
 ## Install
 
@@ -48,10 +48,10 @@ export RIPPLEMEM_DATA_DIR="./memory_data"
 from ripplemem import RippleMem
 
 with RippleMem() as mem:
-    mem.remember("Alex writes backend services in Python and FastAPI", type="fact")
-    mem.remember("Alex runs PostgreSQL in production and SQLite locally", type="fact")
+    mem.remember("Alex builds backend services in Python and FastAPI", type="fact")
+    mem.remember("Alex uses SQLite WAL for lightweight local state", type="fact")
 
-    recalled = mem.recall("What database does Alex use?", top_k=5)
+    recalled = mem.recall("What stack does Alex use for local state?", top_k=5)
     print(recalled)
 ```
 
@@ -131,7 +131,7 @@ Messages can be standard OpenAI dicts (`{"role": "user", "content": "..."}`) or 
 
 | Variable | Description | Default |
 |---|---|---|
-| `RIPPLEMEM_DATA_DIR` | Storage directory (`db/`, `lexical.db`, `graph.json`) | `./ripplemem_data` |
+| `RIPPLEMEM_DATA_DIR` | Storage directory (`db/`, `lexical.db`, `graph.db`) | `./ripplemem_data` |
 | `RIPPLEMEM_EMBEDDING_PROVIDER` | `ollama`, `openrouter`, `openai`, `openai_compatible` | Auto from API keys, else `ollama` |
 | `RIPPLEMEM_EMBEDDING_MODEL` | Embedding model name | Provider default |
 | `RIPPLEMEM_EMBEDDING_BASE_URL` | Custom OpenAI-compatible URL | Provider default |
@@ -160,11 +160,18 @@ To use another embedding backend (e.g. `sentence-transformers`), pass any object
 
 ## Performance
 
-Local storage and traversal overhead measured on ChromaDB + SQLite FTS5 + `graph.json` with a zero-network local embedder (excludes cloud embedding / LLM API latency):
+Local storage and traversal overhead measured on ChromaDB + SQLite FTS5 + SQLite WAL `graph.db` with a zero-network local embedder (excludes cloud embedding / LLM API latency):
 
 ![RippleMem local recall and remember latency benchmark](docs/assets/benchmark.png)
 
-`recall(top_k=10)` stays around 0.9 to 1.4 ms up to 5,000 stored nodes, with the 2-hop graph walk itself taking ~0.01 ms. `remember()` grows linearly with node count due to atomic `graph.json` serialization and `fsync`.
+| Stored nodes | `recall(top_k=10)` p50 / p95 | `remember()` SQLite WAL p50 / p95 | `remember()` v0.1 `graph.json` p50 / p95 | 2-hop graph walk p50 |
+|---:|---:|---:|---:|---:|
+| 100 | 1.17 ms / 1.61 ms | 12.2 ms / 13.1 ms | 16.8 ms / 20 ms | 0.020 ms |
+| 500 | 1.28 ms / 1.59 ms | 15.2 ms / 16.7 ms | 26.6 ms / 47 ms | 0.018 ms |
+| 1,000 | 1.58 ms / 1.97 ms | 19.5 ms / 40.7 ms | 35.6 ms / 58 ms | 0.024 ms |
+| 5,000 | 2.04 ms / 2.49 ms | 24.5 ms / 43.4 ms | 124.5 ms / 158 ms | 0.025 ms |
+
+Switching from full-file `graph.json` rewrites to SQLite WAL cuts `remember()` median latency by **5.1x** at 5,000 nodes (24.5 ms vs 124.5 ms; p95 43.4 ms vs 158 ms), while keeping the indexed 2-hop SQL graph walk around **~0.025 ms**.
 
 ## CLI
 
